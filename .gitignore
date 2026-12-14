@@ -5,6 +5,7 @@ images/
 logs/
 backups/
 __pycache__/
+tests/
 # fonts kept on this computer only
 fonts/local.json
 fonts/local/

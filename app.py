@@ -44,7 +44,7 @@ import store
 import theme as T
 
 APP_NAME = "Nimble Notes"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 APP_DIR = store.APP_DIR
 TEST = bool(os.environ.get("NIMBLE_NOTES_TEST"))  # test runs never touch the registry or start anything
 LOG_PATH = os.path.join(os.path.dirname(store.DATA_DIR), "logs", "nimble_notes.log")
@@ -882,11 +882,14 @@ class RevisionsView(QWidget):
 
 class EscLineEdit(QLineEdit):
     escaped = Signal()
+    stepped = Signal(int)  # Enter: 1, Shift+Enter: -1
 
     def keyPressEvent(self, ev):
         if ev.key() == Qt.Key_Escape:
             self.escaped.emit()
             return
+        if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.stepped.emit(-1 if ev.modifiers() & Qt.ShiftModifier else 1)
         super().keyPressEvent(ev)
 
 
@@ -1026,11 +1029,13 @@ class AppDelegate(QStyledItemDelegate):
             p.setBrush(QColor(T.BG_HI))
             p.drawRoundedRect(box, 7, 7)
         todo = pending and not sel
+        stale = todo and self.win.is_stale(e["id"])  # open lines, but not touched for a day: a fainter mark
         if todo:  # this note still has open lines: amber wash and an amber bar down the left edge
-            p.setBrush(acc(62 if hov else 46))
+            p.setBrush(acc((26 if hov else 16) if stale else (62 if hov else 46)))
             p.drawRoundedRect(box, 7, 7)
-            p.setBrush(QColor(T.ACCENT))
-            p.drawRoundedRect(QRectF(box.left(), box.top() + 5, 3, box.height() - 10), 1.5, 1.5)
+            p.setBrush(acc(105) if stale else QColor(T.ACCENT))
+            p.drawRoundedRect(QRectF(box.left(), box.top() + 7, 2 if stale else 3, box.height() - 14 if stale else box.height() - 10),
+                              1, 1)
         tag_w = 0
         pin_room = pin_fits(box)
         if pin_room:  # the pin keeps its place at the right end; it shows when pinned or under the mouse
@@ -1058,7 +1063,7 @@ class AppDelegate(QStyledItemDelegate):
         elif sel:
             p.setPen(QColor(T.TEXT))
         elif todo:
-            p.setPen(QColor(T.TEXT))
+            p.setPen(QColor(T.TEXT_DIM if stale else T.TEXT))
         else:
             p.setPen(QColor(T.TEXT if hov else T.TEXT_DIM))
         name_rect = box.adjusted(13, 0, -(tag_w + (4 if pin_room else 10)), 0)
@@ -2502,6 +2507,16 @@ class MainWindow(QMainWindow):
         self.place_timer = QTimer(self)
         self.place_timer.setSingleShot(True)
         self.place_timer.timeout.connect(self.check_place)
+        self.user_dragged = False        # the user just dragged or resized the window by its frame
+        self.find_hits, self.find_i, self.find_widgets = [], -1, []  # the search's matches in the open note
+        self.find_timer = QTimer(self)
+        self.find_timer.setSingleShot(True)
+        self.find_timer.timeout.connect(lambda: self.refresh_find(jump=True))
+        self.find_soft = QTimer(self)  # while typing in the note: recount the matches, stay where you are
+        self.find_soft.setSingleShot(True)
+        self.find_soft.timeout.connect(lambda: self.refresh_find(jump=False))
+        self.edit_times, self.edit_times_at = {}, 0.0  # note id -> last edit, for the faded highlight
+        self.screen_changed_at = -1e9    # when the screens, the scaling or the work area last changed
         self.theme_timer = QTimer(self)  # the short pause before a theme being pointed at is shown
         self.theme_timer.setSingleShot(True)
         self.theme_timer.timeout.connect(self.show_preview)
@@ -2519,7 +2534,7 @@ class MainWindow(QMainWindow):
         self.refresh_place_btn()
         app = QApplication.instance()
         app.screenAdded.connect(self.watch_screen)
-        app.screenRemoved.connect(lambda _s: QTimer.singleShot(400, self.reapply_place))
+        app.screenRemoved.connect(lambda _s: (self.note_screen_change(), QTimer.singleShot(400, self.reapply_place)))
         for s in app.screens():
             self.watch_screen(s, quiet=True)
         QTimer.singleShot(0, self.after_resize)
@@ -2560,6 +2575,8 @@ class MainWindow(QMainWindow):
         root.installEventFilter(self)
 
         QShortcut(QKeySequence("Ctrl+F"), self, self.focus_search)
+        QShortcut(QKeySequence("F3"), self, lambda: self.find_step(1))
+        QShortcut(QKeySequence("Shift+F3"), self, lambda: self.find_step(-1))
         QShortcut(QKeySequence("Ctrl+N"), self, self.new_entry)
         QShortcut(QKeySequence("Ctrl+S"), self, self.save_now)
         QShortcut(QKeySequence("F2"), self, self.start_rename)
@@ -2612,6 +2629,8 @@ class MainWindow(QMainWindow):
         self.search.setToolTip("Filters the list as you type. Matches the name, TL;DR, ideas and the "
                                "note text. Several words must all match. Esc clears it.")
         self.search.textChanged.connect(self.apply_filter)
+        self.search.textChanged.connect(lambda _t: self.find_timer.start(150))
+        self.search.stepped.connect(self.find_step)
         srow.addWidget(self.search)
         lay.addLayout(srow)
 
@@ -2822,6 +2841,25 @@ class MainWindow(QMainWindow):
                                "punctuation mark counts as one (the count TokenLite gives). Click into a "
                                "revision and this shows that revision's count instead.")
         head.addWidget(self.tokens)
+        self.find_box = QWidget()  # while a search is typed: where its words are in this note, and < > to step
+        fb = QHBoxLayout(self.find_box)
+        fb.setContentsMargins(6, 0, 0, 0)
+        fb.setSpacing(4)
+        self.find_prev = button("<", "chip", "The match before this one (Shift+Enter in the search box, or Shift+F3).")
+        self.find_prev.setObjectName("sizebtn")
+        self.find_prev.clicked.connect(lambda: self.find_step(-1))
+        self.find_lbl = QLabel()
+        self.find_lbl.setObjectName("findlbl")
+        self.find_lbl.setToolTip("Which match of the search is lit, and how many this note has (its Highlights, "
+                                 "the notes and every revision).")
+        self.find_next = button(">", "chip", "The next match (Enter in the search box, or F3).")
+        self.find_next.setObjectName("sizebtn")
+        self.find_next.clicked.connect(lambda: self.find_step(1))
+        fb.addWidget(self.find_prev)
+        fb.addWidget(self.find_lbl)
+        fb.addWidget(self.find_next)
+        self.find_box.hide()
+        head.addWidget(self.find_box)
         head.addStretch(1)
         self.counts = QLabel()
         self.counts.setObjectName("hint")
@@ -3067,6 +3105,23 @@ class MainWindow(QMainWindow):
     def sort_tag(self, key):
         by, rev = self.sort_of(key)
         return SORT_TAG[by][1 if rev else 0]
+
+    def is_stale(self, eid):
+        """True when the note (its notes or Highlights) was last edited more than a day ago."""
+        now = time.time()
+        if now - self.edit_times_at > 60:
+            self.edit_times, self.edit_times_at = {}, now
+        if eid not in self.edit_times:
+            e, t = self.store.get(eid), 0.0
+            if e:
+                for path in (self.store.notes_path(eid), os.path.join(self.store.entry_dir(e), "ideas.txt")):
+                    try:
+                        t = max(t, os.path.getmtime(path))
+                    except OSError:
+                        pass
+            self.edit_times[eid] = t
+        t = self.edit_times[eid]
+        return bool(t) and now - t > 24 * 3600
 
     def entry_dates(self, e):
         """(made, last edited): when the note was made (an app's folder date for entries from before 2.0),
@@ -4033,6 +4088,8 @@ class MainWindow(QMainWindow):
             self.store.state.setdefault("cursor", {})[self.cur] = self.notes.textCursor().position()
 
     def show_entry(self, eid, push=True):
+        if self.search.text().strip():
+            self.find_timer.start(60)  # a note opened from the search: light its matches and go to the first
         if self.fresh_id and eid != self.fresh_id:
             QTimer.singleShot(0, self.drop_fresh)
         if self.title_edit.isVisible():
@@ -4129,6 +4186,87 @@ class MainWindow(QMainWindow):
 
     def refresh_history(self):
         self.history.show_revisions(self.revs.get(self.cur, []), self.notes_px, self.entry_folder(self.cur))
+        if self.search.text().strip():
+            QTimer.singleShot(0, lambda: self.refresh_find(jump=False))  # the revision boxes were made anew
+
+    # ---- the search inside the open note
+    def find_targets(self):
+        """The open note's text boxes, top to bottom: Highlights, the notes, then every revision."""
+        bodies = [b for b in self.history.bodies.values() if b.isVisible() or not b.isHidden()]
+        bodies.sort(key=lambda b: b.mapTo(self.history, QPoint(0, 0)).y())
+        return [self.ideas, self.notes] + bodies
+
+    def refresh_find(self, jump=False):
+        """Light every match of the search's words in the open note; with `jump`, go to the first one."""
+        words = [w for w in self.search.text().lower().split() if w]
+        for w in self.find_widgets:
+            try:
+                w.setExtraSelections([])
+            except RuntimeError:  # a revision box that was made anew
+                pass
+        self.find_hits, self.find_widgets = [], []
+        if not words or not self.cur:
+            self.find_i = -1
+            self.find_box.hide()
+            return
+        for w in self.find_targets():
+            doc, spans = w.document(), []
+            for word in words:
+                c = doc.find(word, 0)
+                while not c.isNull():
+                    spans.append((c.selectionStart(), c.selectionEnd()))
+                    c = doc.find(word, c.selectionEnd())
+            for a, b in sorted(set(spans)):
+                self.find_hits.append((w, a, b))
+            self.find_widgets.append(w)
+        if jump or not (0 <= self.find_i < len(self.find_hits)):
+            self.find_i = 0 if self.find_hits else -1
+        self.paint_find(scroll=jump)
+        self.find_box.show()
+
+    def paint_find(self, scroll=True):
+        all_fmt, cur_fmt = QTextCharFormat(), QTextCharFormat()
+        all_fmt.setBackground(acc(85))
+        cur_fmt.setBackground(QColor(T.ACCENT))
+        cur_fmt.setForeground(QColor(T.ON_ACCENT))
+        per = {}
+        for i, (w, a, b) in enumerate(self.find_hits):
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = QTextCursor(w.document())
+            sel.cursor.setPosition(a)
+            sel.cursor.setPosition(b, QTextCursor.KeepAnchor)
+            sel.format = cur_fmt if i == self.find_i else all_fmt
+            per.setdefault(id(w), (w, []))[1].append(sel)
+        for w in self.find_widgets:
+            w.setExtraSelections(per.get(id(w), (w, []))[1])
+        n = len(self.find_hits)
+        self.find_lbl.setText(f"{self.find_i + 1} / {n}" if n else "0 found")
+        self.find_prev.setEnabled(n > 1)
+        self.find_next.setEnabled(n > 1)
+        if scroll and n:
+            self.show_hit(*self.find_hits[self.find_i])
+
+    def show_hit(self, w, a, b):
+        """Scroll the match into view, wherever it is."""
+        c = QTextCursor(w.document())
+        c.setPosition(a)
+        if w is self.ideas:
+            keep = w.verticalScrollBar().value()
+            r = w.cursorRect(c)
+            if r.top() < 0 or r.bottom() > w.viewport().height():
+                w.verticalScrollBar().setValue(keep + r.top() - w.viewport().height() // 3)
+            return
+        r = w.cursorRect(c)
+        pt = w.viewport().mapTo(self.scroll.widget(), r.center())
+        self.scroll.ensureVisible(pt.x(), pt.y(), 40, max(60, self.scroll.viewport().height() // 3))
+
+    def find_step(self, step):
+        if not self.find_hits:
+            if self.search.text().strip():
+                self.refresh_find(jump=True)
+            return
+        self.find_i = (self.find_i + step) % len(self.find_hits)
+        self.paint_find()
 
     def update_strike_btn(self):
         doc = self.docs.get(self.cur)
@@ -4506,6 +4644,8 @@ class MainWindow(QMainWindow):
     def on_ideas_changed(self):
         if self._loading or not self.cur:
             return
+        if self.search.text().strip():
+            self.find_soft.start(300)
         self.ideas_cache[self.cur] = self.ideas.toPlainText()
         self.ideas_dirty.add(self.cur)
         self.save_timer.start()
@@ -4785,7 +4925,11 @@ class MainWindow(QMainWindow):
             self.toast.say("The window moves freely again")
 
     def check_place(self):
-        """The window moved or changed size. If that was not the app placing it, it is free again."""
+        """The window moved or changed size. It is let go only when the user moved it: dragged by its frame,
+        or sent elsewhere with Windows+arrow keys. A pixel or two of rounding (at 125% or 150% scaling Windows
+        and Qt round the size differently) is not a move; neither is Windows shifting windows when the
+        screens, the scaling or the work area change: then the window goes back on its strip."""
+        dragged, self.user_dragged = self.user_dragged, False
         here = self.place_of()
         if not here or self.placing or not self.isVisible() or self.isMinimized():
             return
@@ -4793,10 +4937,28 @@ class MainWindow(QMainWindow):
             if not self.isMaximized():
                 self.release_place(quiet=True)
             return
-        if self.isMaximized():
+        if self.isMaximized() or self.place_seen is None:
             return
-        if self.place_seen is not None and self.frame_now() != self.place_seen:
-            self.release_place(quiet=True)
+        now, seen = self.frame_now(), self.place_seen
+        if now == seen:
+            return
+        tol = max(4, round(3 * self.devicePixelRatioF()))
+        near = all(abs(a - b) <= tol for a, b in zip(now, seen))
+        if dragged:
+            if near:
+                self.place_seen = now
+            else:
+                log(f"place let go: dragged from {seen} to {now}")
+                self.release_place(quiet=True)
+            return
+        if near:  # rounding, not a move
+            self.place_seen = now
+            return
+        if time.monotonic() - self.screen_changed_at < 8:  # Windows moved it for a screen change: put it back
+            QTimer.singleShot(0, self.reapply_place)
+            return
+        log(f"place let go: moved from {seen} to {now} (not by a drag, no screen change)")
+        self.release_place(quiet=True)
 
     # ---- Pin: keep other windows out of the strip the window is docked to
     def can_pin(self):
@@ -4876,11 +5038,17 @@ class MainWindow(QMainWindow):
         self.hold_timer.start(ms)
 
     def nativeEvent(self, kind, message):
-        if self.hold is None:  # nearly always: nothing to do
+        if bytes(kind) != b"windows_generic_MSG":
             return False, 0
-        if not self.moving_self and bytes(kind) == b"windows_generic_MSG":
-            msg = _MSG.from_address(int(message))
-            if msg.message == 0x0046 and msg.lParam:  # WM_WINDOWPOSCHANGING from anyone but the app itself
+        msg = _MSG.from_address(int(message))
+        m = msg.message
+        if m == 0x0232:  # WM_EXITSIZEMOVE: the user let go of the frame after dragging or resizing
+            self.user_dragged = True
+            self.place_timer.start(50)
+        elif m in (0x007E, 0x02E0, 0x001A, 0x0218):  # display, scaling, settings (work area), power (wake)
+            self.screen_changed_at = time.monotonic()
+        elif m == 0x0046 and self.hold is not None and not self.moving_self and msg.lParam:
+            if True:  # WM_WINDOWPOSCHANGING from anyone but the app itself, while a strip is being reserved
                 wp = _WINDOWPOS.from_address(msg.lParam)
                 if not wp.flags & 0x2:  # SWP_NOMOVE not set: it would move
                     wp.x, wp.y = self.hold[0], self.hold[1]
@@ -4923,8 +5091,12 @@ class MainWindow(QMainWindow):
                                       "any side, or in a corner, like Windows+arrow keys. It stays there, "
                                       "even after a restart, until you drag it away.")
 
+    def note_screen_change(self):
+        self.screen_changed_at = time.monotonic()
+
     def watch_screen(self, s, quiet=False):
-        s.availableGeometryChanged.connect(lambda _r: QTimer.singleShot(400, self.reapply_place))
+        self.note_screen_change()
+        s.availableGeometryChanged.connect(lambda _r: (self.note_screen_change(), QTimer.singleShot(400, self.reapply_place)))
         if not quiet:
             QTimer.singleShot(400, self.reapply_place)
 
@@ -5101,6 +5273,8 @@ class MainWindow(QMainWindow):
     def on_notes_changed(self):
         if self._loading or not self.cur or self.cur not in self.docs:  # a note just dropped has no text any more
             return
+        if self.search.text().strip():
+            self.find_soft.start(300)
         self.dirty.add(self.cur)
         self.save_timer.start()
         self.update_strike_btn()
@@ -5122,12 +5296,14 @@ class MainWindow(QMainWindow):
                     self.store.write_notes(eid, store.join_notes(self.docs[eid].toPlainText(),
                                                                  self.revs.get(eid, []), self.imgs.get(eid, [])))
                     self.mtimes[eid] = mtime(self.store.notes_path(eid))
+                    self.edit_times.pop(eid, None)  # just edited: its row is no longer faded
                     wrote = True
                     self.refresh_open(eid)
                 self.dirty.discard(eid)
             for eid in list(self.ideas_dirty):
                 self.store.write_ideas(eid, self.ideas_cache.get(eid, ""))
                 self.ideas_dirty.discard(eid)
+                self.edit_times.pop(eid, None)
                 wrote = True
             if self.meta_dirty:
                 self.store.save_entries()

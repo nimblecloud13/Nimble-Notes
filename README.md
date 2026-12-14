@@ -44,7 +44,8 @@ right-click it for **Quit**. Launching it a second time shows the window that is
   it (+ New then adds the note at its top); click its arrow, or double-click it, to fold it. Under the
   search box: the **Groups** drop-down, then **+ Section** right above the first section. At the bottom: **+ New**, **Change Font** with **-** and **+** for the text size,
   and NimbleCloud13. The note you are on is lit in a lighter navy; a note with open lines has an amber
-  wash and an amber bar, and is lit gold when it is the one you are on.
+  wash and an amber bar, and is lit gold when it is the one you are on. A note with open lines that has
+  not been edited for a day has the same marks, but faint.
 - **Names come first.** When the list gets narrow, the tags on a row go before any letter of the
   name is cut.
 - **The note's name**: under the row of buttons (Group, Fork, Pin, Open folder, Launch).
@@ -64,11 +65,19 @@ Everything saves by itself about a second after you stop typing.
 | Enter (in the list) | Open the note, in one-pane view too |
 | Ctrl + and Ctrl - | Notes text bigger or smaller; Ctrl+0 resets. Ctrl with the mouse wheel works too |
 | Ctrl+F | Search names, highlights and note text. Esc clears it |
+| Enter / Shift+Enter, F3 / Shift+F3 | While searching: the next or the previous match in the open note |
 | Ctrl+N | New note under the current one |
 | Ctrl+G | Switch the list between the groups shown last and every note |
 | F2 | Rename the current note (or double-click its name) |
 | Del | Remove the note selected in the list (a toast offers Undo) |
 | Mouse back / forward | Walk through the notes you visited; with one pane showing, switch between the list and the note |
+
+## Search
+
+Type in the search box (Ctrl+F) and the list keeps only the notes that have those words. Open one and
+every match in it is lit (its Highlights, the notes and every revision), the first one is scrolled into
+view, and **<** **>** beside Copy note step through them with a count such as 2 / 5. Enter and
+Shift+Enter in the search box, or F3 and Shift+F3, do the same.
 
 ## New notes
 
@@ -155,7 +164,9 @@ screen** are in the same menu.
 
 **Pin**: when the window is docked against a side (not a corner), a **Pin** button shows in the row
 under the note's name. Pinned, that strip of the screen is reserved the way the taskbar is: other windows keep
-out of it, and Nimble Notes stays where it is. Minimized, the strip goes back to Windows (other
+out of it, and Nimble Notes stays where it is. The window keeps its place (and Pin) until you drag it
+away or send it elsewhere with Windows+arrow keys; when Windows shifts it for a screen or scaling change,
+it goes back on its strip. Minimized, the strip goes back to Windows (other
 windows and desktop icons can use it again); restored, it is reserved again.
 
 **The top left corner**: click the very top left corner of the screen and Nimble Notes comes to the
